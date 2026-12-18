@@ -151,6 +151,7 @@ class Agent:
         self.sys_prompt += "\n# The initial state identifies each item's parent container. To access an item in a closed container, find the item, open its parent, and find the item again before interacting with it. The examples illustrate flat programs with primitive calls and optional assert/else recovery."
 
         self.step_results = []
+        self.plan_steps = []
         self.generated_plan = ""
 
     def plan(self, instruction: str, *, feedback="") -> str:
@@ -1444,6 +1445,8 @@ class Agent:
                 if self.check_assert(relation, item, state) or recovery is None:
                     continue
                 value = recovery
+                if self.wrapper is not None:
+                    self.plan_steps[pos] = {"action": value}
             pending = [v if k == "action" else None for k, v, _ in steps[pos + 1 :]]
             event = parse_action(value)
             op = event["action"]
@@ -1454,7 +1457,7 @@ class Agent:
 
             if op in ("pick", "put", "fillLiquid") and self.wrapper is None:
                 for access in planner.access(name, op):
-                    yield pos, access, [value] + pending
+                    yield None, access, [value] + pending
 
             if op == "pick" and any(cmd and cmd.startswith("put ") for cmd in pending):
                 _, obj = planner.get_obj_id_from_name(*planner.object_reference(name))
@@ -1465,7 +1468,7 @@ class Agent:
                         re.I,
                     )
                     if not requested:
-                        yield pos, "close " + name, [value] + pending
+                        yield None, "close " + name, [value] + pending
             elif op == "fillLiquid":
                 _, obj = planner.get_obj_id_from_name(*planner.object_reference(name))
                 if (
@@ -1474,11 +1477,11 @@ class Agent:
                     and obj.get("fillLiquid") != event["liquid"]
                     and event["liquid"] in liquids
                 ):
-                    yield pos, "emptyLiquid " + name, [value] + pending
+                    yield None, "emptyLiquid " + name, [value] + pending
             elif op == "turn_on":
                 _, obj = planner.get_obj_id_from_name(*planner.object_reference(name))
                 if obj and obj["receptacle"] and obj["toggleable"] and obj["openable"] and obj["isOpen"]:
-                    yield pos, "close " + name, [value] + pending
+                    yield None, "close " + name, [value] + pending
             elif (
                 op == "put"
                 and held
@@ -1494,10 +1497,10 @@ class Agent:
                     vessel = planner.get_obj(filled)
                     if vessel["isFilledWithLiquid"] and vessel["pickupable"]:
                         with planner.object_instance(filled) as source:
-                            yield pos, "find " + source, ["pick " + source, value] + pending
-                            yield pos, "pick " + source, [value] + pending
+                            yield None, "find " + source, ["pick " + source, value] + pending
+                            yield None, "pick " + source, [value] + pending
                         if focus and focus != source:
-                            yield pos, "find " + focus, [value] + pending
+                            yield None, "find " + focus, [value] + pending
                         held = self.env.last_event.metadata["inventoryObjects"]
                 if held and len(liquids) == 1:
                     obj = planner.get_obj(held[0]["objectId"])
@@ -1505,8 +1508,8 @@ class Agent:
                     if obj["canFillWithLiquid"] and not already_filled(obj, liquid):
                         refill = f"fillLiquid {obj['objectType']} {liquid}"
                         if obj["isFilledWithLiquid"]:
-                            yield pos, "emptyLiquid " + obj["objectType"], [refill, value] + pending
-                        yield pos, refill, [value] + pending
+                            yield None, "emptyLiquid " + obj["objectType"], [refill, value] + pending
+                        yield None, refill, [value] + pending
                 filled = None
 
             before = len(self.step_results)
@@ -1527,6 +1530,7 @@ class Agent:
 
     def run(self, instruction: str, *, program=None):
         self.step_results = []
+        self.plan_steps = []
         self._instruction = strip_requirement(instruction)
         if program is None:
             steps = self._plan_steps(self._instruction)
@@ -1542,7 +1546,9 @@ class Agent:
         if aliases:
             self.wrapper._trace(dict(stage="program_placement_names", aliases=aliases))
             steps = self._placement_steps(steps, aliases)
-        actions = [value for kind, value, _ in steps if kind == "action"]
+        # Keep program positions stable across conditional branches and helper actions.
+        self.plan_steps = [{"action": v} if k == "action" else None for k, v, _ in steps]
+        actions = [step["action"] for step in self.plan_steps if step]
         self.wrapper.infer_temporal_rules(self._instruction, program=actions)
         for pos, value, pending in self._commands(steps):
             if (
@@ -1607,6 +1613,8 @@ class Agent:
                     break
             result = self.wrapper.interact(value)
             self.step_results.append(result)
+            if pos is not None:
+                self.plan_steps[pos]["success"] = result["success"]
             if (
                 value == "drop"
                 and result.get("success")

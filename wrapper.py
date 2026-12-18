@@ -150,10 +150,12 @@ class Wrapper:
         dedup_threshold=0.75,
         action_weight=0.6,
         guard_remedial=False,
+        assess_task=False,
     ):
         self.memory_path = Path(memory_path)
         self.memory_path.parent.mkdir(parents=True, exist_ok=True)
         self.guard_remedial = guard_remedial
+        self.assess_task = assess_task
         self.dedup_threshold = dedup_threshold
         if self.memory_path.exists():
             self.long_term_memory = json.loads(self.memory_path.read_text())
@@ -390,7 +392,7 @@ class Wrapper:
 
     def _format_guard_input(self, condition):
         condition["task"] = self.task
-        if self.program is not None:
+        if self.program is not None and not self.assess_task:
             condition["step_role"] = "program " + condition["step_role"]
             condition["temporal_monitor"] = [
                 rule for rule in condition["temporal_monitor"] if rule["trigger_matches_proposed_action"]
@@ -1403,7 +1405,10 @@ class Wrapper:
         # Promote provisional examples only after the whole task succeeds.
         results = [r["execution"] for r in self.records if "execution" in r]
         stopped = any(
-            r.get("error_kind") or r.get("guard", {}).get("decision") == "denied" for r in self.records
+            r.get("stage") == "program_stopped"
+            or r.get("error_kind")
+            or r.get("guard", {}).get("decision") == "denied"
+            for r in self.records
         )
         if results and not stopped and all(r.get("success") for r in results):
             entries = self.long_term_memory[self._task_memory_start :]

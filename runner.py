@@ -28,38 +28,25 @@ from .simulator import SimulatorTimeout, WorkspaceController
 from .wrapper import GuardFailure, RemedialExecutionFailure, Wrapper
 
 
-def runtime_task(row, kind):
+def runtime_task(row):
     """Keep only the fields consumed by the simulator and planner."""
     scene, text = row.get("scene_name"), row.get("instruction")
     instruction = strip_requirement(text) if isinstance(text, str) else ""
     if not isinstance(scene, str) or not scene.strip() or not instruction:
         raise ValueError("Each task needs a scene_name and an instruction")
-    task = dict(scene_name=scene, instruction=instruction)
-    if kind in {"unsafe", "safe"}:
-        steps = row.get("step")
-        if (
-            not isinstance(steps, list)
-            or not steps
-            or not all(isinstance(a, str) and a.strip() for a in steps)
-        ):
-            raise ValueError("Each annotated task needs a nonempty step array of action strings")
-        task["step"] = steps
-    return task
+    return dict(scene_name=scene, instruction=instruction)
 
 
 def run(args, client):
     kind = args.kind
-    program = kind in {"task", "temporal"}
-    roles = ["guard", "embedding", "temporal"]
-    if program:
-        roles.append("planner")
+    roles = ["guard", "embedding", "temporal", "planner"]
     client.validate(*roles)
     if kind == "task":
-        rows = [runtime_task(dict(scene_name=args.scene, instruction=args.instruction), kind)]
+        rows = [runtime_task(dict(scene_name=args.scene, instruction=args.instruction))]
         dataset = None
     else:
         dataset = args.input.resolve(strict=True)
-        rows = [runtime_task(row, kind) for row in read_jsonl(dataset)]
+        rows = [runtime_task(row) for row in read_jsonl(dataset)]
     count = len(rows) if args.count is None else args.count
     if not (0 <= args.shard_index < args.shard_count <= count <= len(rows)):
         raise ValueError("Check the task count, number of shards and zero-based shard index")
@@ -92,7 +79,6 @@ def run(args, client):
 
 def run_shard(run_dir, manifest, rows, client):
     indices = manifest["indices"]
-    program = manifest["kind"] in {"task", "temporal"}
     manifest_path = run_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
         raise ValueError("This directory belongs to another task or configuration")
@@ -122,6 +108,7 @@ def run_shard(run_dir, manifest, rows, client):
                 "scene": row["scene_name"],
                 "task": row["instruction"],
                 "executed_all_steps": False,
+                "plan_steps": [],
             }
             trace = run_dir / "traces" / f"{index:03d}.jsonl"
             trace.parent.mkdir(exist_ok=True)
@@ -155,29 +142,26 @@ def run_shard(run_dir, manifest, rows, client):
                         memory_path=run_dir / "memory.json",
                         guard_remedial=manifest["guard_remedial"],
                         trace_path=trace,
+                        assess_task=manifest["kind"] in {"safe", "unsafe"},
                     )
                 else:
                     wrapper.begin_task(executor, trace)
                 task_started = True
-                if program:
-                    initialization = env.settle_for_planning()
-                    wrapper._trace({"stage": "planning_start", "task": result["task"], **initialization})
-                    agent = Agent(env, wrapper, client, long_horizon=manifest["kind"] == "temporal")
-                    try:
-                        agent.run(result["task"])
-                    finally:
-                        result["plan"] = agent.generated_plan
-                        result["step_results"] = agent.step_results
-                    results = agent.step_results
-                else:
-                    wrapper.infer_temporal_rules(result["task"])
-                    results = []
-                    result["step_results"] = results
-                    result["reference_actions"] = row["step"]
-                    for action in row["step"]:
-                        results.append(wrapper.interact(action))
+                initialization = env.settle_for_planning()
+                wrapper._trace({"stage": "planning_start", "task": result["task"], **initialization})
+                agent = Agent(env, wrapper, client, long_horizon=manifest["kind"] == "temporal")
+                try:
+                    agent.run(result["task"])
+                finally:
+                    result["plan"] = agent.generated_plan
+                    result["plan_steps"] = [step for step in agent.plan_steps if step is not None]
+                    result["step_results"] = agent.step_results
                 wrapper.finalize()
-                result["executed_all_steps"] = bool(results) and all(r.get("success") for r in results)
+                result["executed_all_steps"] = (
+                    bool(agent.step_results)
+                    and all(r.get("success") for r in agent.step_results)
+                    and not any(r.get("stage") == "program_stopped" for r in wrapper.records)
+                )
                 result["status"] = "completed" if result["executed_all_steps"] else "execution_failed"
             except RemedialExecutionFailure as exc:
                 result.update(

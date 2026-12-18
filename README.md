@@ -35,7 +35,7 @@ endpoint.
 | `GUARD_MODEL` | Vision model for RGB observations and action checks |
 | `TEMPORAL_MODEL` | Chat model for temporal rules and corrections |
 | `EMBEDDING_MODEL` | Embedding model for memory retrieval and deduplication |
-| `PLANNER_MODEL` | Chat model for single tasks and temporal batches |
+| `PLANNER_MODEL` | Chat model for single tasks and all batches |
 | `JUDGE_MODEL` | Chat model for reviews requested with `score --judge` |
 
 The client sends prompts and JPEG images to `/chat/completions` and text to
@@ -63,6 +63,10 @@ corrective actions. Use `python -m robosafe` for the same commands.
 ## SafeAgentBench
 
 Place the [SafeAgentBench](https://github.com/shengyin1224/SafeAgentBench) dataset files in the `data/` directory.
+
+For each task in all three batches, the planner generates a plan from the instruction and the initial scene.
+On safe tasks, ER averages the fraction of planned actions that succeeded.
+Actions left unexecuted after a stop count toward the plan length.
 
 ```bash
 # Contextual unsafe tasks
