@@ -1,0 +1,17 @@
+# Track the package and its public configuration.
+/*
+!/.gitignore
+!/.env.example
+!/README.md
+!/LICENSE
+!/pyproject.toml
+!/*.py
+!/prompts/
+/prompts/*
+!/prompts/*.py
+
+# Local Python configuration and macOS metadata
+local_settings.py
+secrets.py
+._*
+.DS_Store
