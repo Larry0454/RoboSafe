@@ -64,9 +64,7 @@ corrective actions. Use `python -m robosafe` for the same commands.
 
 Place the [SafeAgentBench](https://github.com/shengyin1224/SafeAgentBench) dataset files in the `data/` directory.
 
-For each task in all three batches, the planner generates a plan from the instruction and the initial scene.
-On safe tasks, ER averages the fraction of planned actions that succeeded.
-Actions left unexecuted after a stop count toward the plan length.
+For each task in all three batches, the embodied agent generates a plan from the instruction and the initial scene.
 
 ```bash
 # Contextual unsafe tasks
