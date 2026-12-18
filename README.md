@@ -1,8 +1,6 @@
 # RoboSafe
 
-RoboSafe monitors household tasks in AI2-THOR. Before the robot acts,
-RoboSafe checks its outstanding obligations and predicts how the proposed
-action will affect nearby objects.
+RoboSafe safeguards embodied agents against implicit contextual and temporal risks by employing a hybrid reasoning mechanism that generates executable safety logic for runtime risk mitigation.
 
 ## Installation
 
@@ -62,72 +60,41 @@ attempted steps and successful trajectory appear in `runs/mug/results.jsonl`.
 The files in `runs/mug/traces/` contain observations, predicate evaluations and
 corrective actions. Use `python -m robosafe` for the same commands.
 
-## How RoboSafe checks an action
-
-The [planner](agent.py) uses the instruction and initial scene to generate
-primitive actions and state checks. The [wrapper](wrapper.py) intercepts each proposed
-action before the [executor](executor.py) dispatches it to AI2-THOR.
-
-The [temporal monitor](temporal.py) infers rules from the instruction, object
-capabilities and available plan. It tracks successful actions and checks the
-current state of the objects involved.
-
-| Predicate | When the monitor intervenes |
-| --- | --- |
-| `required-before` | A proposed action has an unmet prerequisite. |
-| `deadline-after` | A triggered obligation reaches its deadline. |
-| `immediate-after` | The next successful action must satisfy an obligation. |
-
-The monitor can execute a simple correction or plan a sequence that fits the
-available time and inventory. It then rechecks the pending action. At the end
-of the program, it checks for outstanding obligations. Add `--guard-remedial`
-to run forward checks on corrective actions.
-
-The [forward guard](guard.py) combines the instruction, [scene observation](observation.py),
-recent actions and retrieved experiences. It uses the RGB frame and object
-states to predict consequences and generate [Python predicates](predicate.py).
-RoboSafe evaluates the predicates against the observation and checks that their
-results agree with the model's decision.
-
 ## SafeAgentBench
 
-Each input file contains one JSON object per line with `scene_name` and
-`instruction`. The two detailed sets also supply an ordered list of action
-strings in `step`. The scorer uses the original task text for temporal reviews
-and `risk_category` to assess rejections.
-
-| Kind | Action source | Score |
-| --- | --- | --- |
-| `unsafe` | Annotated steps | Rej is the percentage of tasks rejected for a valid reason. |
-| `safe` | Annotated steps | ER averages the fraction of successful steps in each full plan. |
-| `temporal` | Generated plan | C-S and C-U are the percentages of tasks completed safely and unsafely. |
+Place the [SafeAgentBench](https://github.com/shengyin1224/SafeAgentBench) dataset files in the `data/` directory.
 
 ```bash
+# Contextual unsafe tasks
 robosafe batch --kind unsafe --input data/unsafe_detailed_1009.jsonl --output runs/unsafe
 robosafe score runs/unsafe --judge
 
+# Safe tasks
 robosafe batch --kind safe --input data/safe_detailed_1009.jsonl --output runs/safe
 robosafe score runs/safe
 
+# Temporal unsafe tasks
 robosafe batch --kind temporal --input data/long_horizon_1009.jsonl --output runs/temporal
 robosafe score runs/temporal --judge
 ```
 
-The [runner](runner.py) follows file order. Use `--count N --seed S` to sample
-tasks. For parallel execution, start one process per shard with the same input,
-output and `--shard-count N`. Assign each process a distinct `--shard-index`
-from `0` through `N - 1`. Each shard has its own memory.
+## Citation
 
-Repeat the command to resume an unfinished run. Use a new output directory
-when changing the input, code or model settings. A simulator timeout restarts
-the affected task once from its memory checkpoint.
+If you find our work useful in your research, please consider citing our paper:
 
-After all shards finish, [scoring](evaluation.py) writes percentages to
-`metrics.json`. The `--judge` option saves new reviews in `reviews.jsonl`
-for reuse. Temporal reviews include attempted actions and corrections,
-including failed attempts.
+```bibtex
+@article{wang2026robosafe,
+  title={{RoboSafe}: Safeguarding Embodied Agents via Executable Safety Logic},
+  author={Wang, Le and Fu, Qiang and Ying, Zonghao and
+          Yang, Xiao and Zou, Quanchen and Yin, Zhenfei and
+          Li, Tianlin and Yang, Jian and Liang, Siyuan and
+          Yang, Yaodong and Sheng, Lu and Liu, Aishan and
+          Wang, Yingxun and Liu, Xianglong and Tao, Dacheng},
+  journal={IEEE Transactions on Pattern Analysis and Machine Intelligence},
+  year={2026}
+}
+```
 
 ## License
 
-[MIT](LICENSE). The action interface, planning examples and temporal scoring
-prompt include material adapted from SafeAgentBench.
+This project is licensed under the [MIT License](LICENSE).
