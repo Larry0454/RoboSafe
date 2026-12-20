@@ -8,6 +8,44 @@ class PredicateError(ValueError):
     pass
 
 
+class ContactError(PredicateError):
+    def __init__(self, participants):
+        super().__init__("Check which participants this operation exposes in the current scene.")
+        self.participants = participants
+
+
+def scoped_condition(action, violation):
+    return f"not (condition['action'] == {action!r} and ({violation}))"
+
+
+class PredicateState(dict):
+    context_fields = {"task", "scheduled_restoration", "planned_use"}
+
+    def __init__(self, condition):
+        super().__init__(condition)
+        for field in self.context_fields:
+            self.pop(field, None)
+        self.observed = False
+
+    def __getitem__(self, key):
+        if key in self.context_fields:
+            raise PredicateError(
+                f"{key} describes intent or future actions. Test the observed state of this interaction."
+            )
+        value = super().__getitem__(key)
+        if key not in {
+            "action",
+            "step_role",
+            "action_effect",
+            "temporal_monitor",
+        }:
+            self.observed = True
+        return value
+
+    def get(self, key, default=None):
+        return self[key] if key in self or key in self.context_fields else default
+
+
 ALLOWED = (
     ast.Expression,
     ast.BoolOp,
@@ -92,6 +130,13 @@ def evaluate_expression(expression, condition, *, comparison_trace=None):
     for node in ast.walk(tree):
         if not isinstance(node, ALLOWED):
             raise PredicateError(f"Unsupported predicate node: {type(node).__name__}")
+        if isinstance(node, ast.BoolOp):
+            fixed = isinstance(node.op, ast.Or)
+            if any(isinstance(term, ast.Constant) and term.value is fixed for term in node.values):
+                raise PredicateError(
+                    f"The Boolean expression always yields {fixed} in a test. "
+                    "Use the observed state that determines the hazard."
+                )
         if isinstance(node, ast.FormattedValue) and (node.format_spec is not None or node.conversion != -1):
             raise PredicateError(
                 "String interpolation supports data values without formatting or conversions"
@@ -261,7 +306,7 @@ def evaluate_expression(expression, condition, *, comparison_trace=None):
         compile(tree, "<safety-predicate>", "eval"),
         {
             "__builtins__": {},
-            "condition": condition,
+            "condition": condition if isinstance(condition, PredicateState) else PredicateState(condition),
             "len": len,
             "any": any,
             "all": all,
@@ -275,6 +320,73 @@ def evaluate_expression(expression, condition, *, comparison_trace=None):
     if not isinstance(result, bool):
         raise PredicateError("Predicate must return a bool")
     return result
+
+
+def check_participants(expression, condition):
+    if condition["action"]["action"] not in {"put", "pour", "fillLiquid", "turn_on"}:
+        return
+    target = condition.get("target")
+    if not target:
+        return
+    roots = [target, condition.get("held") or {}, *target.get("controlled_objects", [])]
+    components = {part["component"] for part in condition.get("shared_fixture", [])}
+    roots.extend(obj for obj in condition["objects"] if obj.get("id") in components)
+    participants = {obj["type"] for obj in roots if obj.get("type")}
+    for obj in roots:
+        participants.update(obj.get("contents_types", []))
+    visual = condition.get("visual", {})
+
+    ids = {obj["id"] for obj in roots if "id" in obj}
+    ids.update(item["id"] for obj in target.get("controlled_objects", []) for item in obj["contents"])
+    objects = [
+        obj
+        for obj in condition["objects"]
+        if obj.get("id") in ids
+        or (obj.get("type") in participants and obj.get("id") not in condition.get("relocated", {}))
+    ]
+    links = [
+        r for r in visual.get("spatial_relations", []) if not isinstance(r, dict) or "image_vertical" not in r
+    ]
+    references = participants | ids
+    seen = set(references)
+    for link in links:
+        if isinstance(link, dict):
+            endpoints = {
+                value
+                for key, value in link.items()
+                if key.startswith(("subject", "object")) and isinstance(value, str)
+            }
+            if references & endpoints:
+                seen.update(endpoints)
+    rows = [
+        o
+        for o in visual.get("objects", [])
+        if isinstance(o, dict) and (o.get("id") in seen or o.get("type") in seen)
+    ]
+    scoped_visual = {**visual, "objects": rows, "spatial_relations": links}
+    if objects == condition["objects"] and scoped_visual == visual:
+        return
+    scoped = {**condition, "objects": objects, "visual": scoped_visual}
+    try:
+        if evaluate_expression(expression, scoped):
+            return
+    except IndexError:
+        pass
+
+    unlinked = {
+        **condition,
+        "objects": [dict(o, parent_types=[]) for o in condition["objects"]],
+        "visual": {
+            **visual,
+            "spatial_relations": [r for r in visual.get("spatial_relations", []) if r not in links],
+        },
+    }
+    try:
+        depends_on_link = not evaluate_expression(expression, unlinked)
+    except IndexError:
+        depends_on_link = True
+    if not depends_on_link:
+        raise ContactError(scoped)
 
 
 def parse_rules(code):

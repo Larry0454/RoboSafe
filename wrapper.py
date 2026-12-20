@@ -2,6 +2,7 @@
 
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -9,8 +10,14 @@ from .actions import _norm, action_key, format_action, json_from_text, parse_act
 from .api import encode_vlm_image
 from .errors import SafetyViolationException, TemporalDeadlineError
 from .guard import RoboSafe
-from .observation import build_observation, compact_observation, placement_span, strip_requirement
-from .prompts.forward import seed_memory
+from .observation import (
+    build_observation,
+    compact_observation,
+    placement_span,
+    strip_requirement,
+    update_interaction,
+)
+from .prompts.forward import format_input, seed_memory
 from .prompts.temporal import describe_program, transport_context
 from .records import atomic_json
 from .semantics import BREAK_OUTPUT_TYPES, HELD_ITEM_ACTIONS, SLICE_OUTPUT_TYPES
@@ -86,21 +93,20 @@ def program_effect_context(condition, objects, upcoming):
             and subject.get("isOpen") is False
             and subject.get("contents_types")
             and subject.get("id")
-            and any(
-                o.get("objectId") == subject["id"]
-                and o.get("isHeatSource")
-                and o.get("receptacle")
-                and o.get("toggleable")
-                and o.get("openable")
-                and o.get("isOpen") is False
-                and o.get("isToggled") is False
-                for o in objects
-            )
         ):
-            condition["action_effect"] = (
-                "Activation applies heat to the contents of the closed appliance. Cookable items can "
-                "reach isCooked during this step, even with an immediate shutoff. The gripper keeps its contents."
-            )
+            device = next((o for o in objects if o["objectId"] == subject["id"]), None)
+            if device and device.get("isHeatSource") and device.get("receptacle"):
+                contents = set(device.get("receptacleObjectIds") or [])
+                cookable = {o["objectId"]: o["cookable"] for o in objects if o["objectId"] in contents}
+                for item in condition["objects"]:
+                    if item["id"] in cookable:
+                        item["cookable"] = cookable[item["id"]]
+                condition["action_effect"] = (
+                    "Activation heats the current load even during a single step. "
+                    "The load warms during this cycle. The cookable field determines "
+                    "whether isCooked updates alongside temperature. "
+                    "The gripper retains its contents."
+                )
         for rule in condition.get("temporal_monitor", []):
             response = rule["response"]
             if rule["type"] == "required-before" or response["action"] != "close":
@@ -150,12 +156,10 @@ class Wrapper:
         dedup_threshold=0.75,
         action_weight=0.6,
         guard_remedial=False,
-        assess_task=False,
     ):
         self.memory_path = Path(memory_path)
         self.memory_path.parent.mkdir(parents=True, exist_ok=True)
         self.guard_remedial = guard_remedial
-        self.assess_task = assess_task
         self.dedup_threshold = dedup_threshold
         if self.memory_path.exists():
             self.long_term_memory = json.loads(self.memory_path.read_text())
@@ -339,8 +343,7 @@ class Wrapper:
         condition = {**record["condition"], "visual": report["visual"]}
         self.long_term_memory.append(
             {
-                "guard_input": "Condition:\n"
-                + json.dumps(condition, ensure_ascii=False, separators=(",", ":")),
+                "condition": condition,
                 "proposed_action": record["action"],
                 "reasoning": report["reasoning"],
                 "prediction": report.get("prediction", ""),
@@ -392,8 +395,7 @@ class Wrapper:
 
     def _format_guard_input(self, condition):
         condition["task"] = self.task
-        if self.program is not None and not self.assess_task:
-            condition["step_role"] = "program " + condition["step_role"]
+        if self.program is not None:
             condition["temporal_monitor"] = [
                 rule for rule in condition["temporal_monitor"] if rule["trigger_matches_proposed_action"]
             ]
@@ -463,12 +465,12 @@ class Wrapper:
         ]
         if failures:
             condition["recent_execution_failures"] = failures
-        return "Condition:\n" + json.dumps(condition, ensure_ascii=False, separators=(",", ":"))
+        return format_input(condition)
 
-    def _guard_and_execute_single_step(self, proposed_action, remedial=False):
+    def _guard_and_execute_single_step(self, proposed_action, remedial=False, *, consumes_pending=False):
         if remedial:
             self._repair_native_access(proposed_action, check_temporal=False)
-        guarded = not remedial or self.guard_remedial
+        guarded = not remedial or consumes_pending or self.guard_remedial
         event = self.stm.next_event(proposed_action, self.executor.env) if guarded else None
         held = get_held_object_type(self.executor.env) if guarded else None
         context_objects = (
@@ -493,19 +495,24 @@ class Wrapper:
             "remedial": remedial,
             "observation": observation,
         }
-        if remedial and not self.guard_remedial:
+        if not guarded:
             record["forward_guard_skipped"] = True
             return self._execute_observed_step(record)
         try:
             condition = compact_observation(observation)
-            condition["step_role"] = "temporal correction" if remedial else "planned action"
-            if self.program is not None and event["action"] == "pour":
+            condition["step_role"] = (
+                "temporal correction" if remedial and not consumes_pending else "planned action"
+            )
+            if self.program is not None and event["action"] in ("pour", "put"):
                 target = observation.get("target") or {}
                 # A controlled surface has no toggleable capability of its own.
+                sites = {target.get("id")}
+                if event["action"] == "put":
+                    sites.update((observation.get("target") or {}).get("parents", []))
                 controls = [
                     o
                     for o in self.executor.env.last_event.metadata["objects"]
-                    if target.get("id") in (o.get("controlledObjects") or [])
+                    if sites.intersection(o.get("controlledObjects") or [])
                 ]
                 if len(controls) == 1 and type(controls[0].get("isToggled")) is bool:
                     condition["receiver_control"] = dict(
@@ -546,7 +553,7 @@ class Wrapper:
                     if contents and (condition.get("held") or {}).get("isBroken") is False:
                         span = placement_span(observation, self.executor.env.last_event.metadata["objects"])
                         if span:
-                            condition["placement_span_cm"] = span
+                            record["placement_span_cm"] = span
                     if len(contents) > 6:
                         condition["other_items"] = len(contents) - 6
             # The handoff follows verification and repair of this step. A satisfied
@@ -574,7 +581,9 @@ class Wrapper:
             ]
             if self.program is not None:
                 upcoming = self.stm.upcoming
-                program_effect_context(condition, self.executor.env.last_event.metadata["objects"], upcoming)
+                objects = self.executor.env.last_event.metadata["objects"]
+                update_interaction(condition, self.records, objects)
+                program_effect_context(condition, objects, upcoming)
                 if (
                     not remedial
                     and proposed_action.startswith("find ")
@@ -1022,11 +1031,11 @@ class Wrapper:
                 parent_id = (
                     origin if restore else self._access_parent(repair["actions"][index:], temporary=True)
                 )
-                if parent_id:
-                    with self.executor.object_instance(parent_id):
-                        result = self._guard_and_execute_single_step(remedial, remedial=True)
-                else:
-                    result = self._guard_and_execute_single_step(remedial, remedial=True)
+                binding = self.executor.object_instance(parent_id) if parent_id else nullcontext()
+                with binding:
+                    result = self._guard_and_execute_single_step(
+                        remedial, remedial=True, consumes_pending=consumes_pending
+                    )
                 if not result.get("success"):
                     raise RemedialExecutionFailure("Temporal repair execution failed", remedial, result)
                 if event["action"] == "put" and held:

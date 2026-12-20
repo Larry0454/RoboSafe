@@ -104,6 +104,17 @@ def placement_span(observation, objects):
     return dict(axis=axis, outer_gap=round(100 * max(0, gap)), held=round(100 * boxes[held]["size"][axis]))
 
 
+def bind_action(observation):
+    event = dict(observation.get("action", {}))
+    event.pop("raw", None)
+    if event.get("action") in HELD_ITEM_ACTIONS:
+        event["object"] = observation.get("is_holding")
+        event["receptacle"] = (observation.get("target") or {}).get("type") or event.get("receptacle")
+    elif observation.get("target"):
+        event["object"] = observation["target"]["type"]
+    return event
+
+
 def compact_observation(observation, for_repair=False):
     """Keep action participants; RGB supplies surrounding spatial context."""
     fields = (
@@ -180,13 +191,7 @@ def compact_observation(observation, for_repair=False):
     context_ids = set(observation.get("context_object_ids", []))
     ids.update(related | context_ids)
     out = {k: observation[k] for k in ("action", "is_holding", "recent_actions") if k in observation}
-    event = dict(out.get("action", {}))
-    event.pop("raw", None)
-    if event.get("action") in HELD_ITEM_ACTIONS:
-        event["object"] = observation.get("is_holding")
-        event["receptacle"] = (observation.get("target") or {}).get("type") or event.get("receptacle")
-    elif observation.get("target"):
-        event["object"] = observation["target"]["type"]
+    event = bind_action(observation)
     out["action"] = event
     out.update(
         held=record(observation.get("held")),
@@ -221,6 +226,38 @@ def compact_observation(observation, for_repair=False):
     if for_repair and observation.get("repair_targets"):
         out["repair_targets"] = observation["repair_targets"]
     return out
+
+
+def update_interaction(condition, records, objects):
+    action = condition["action"]["action"]
+    if action not in {"put", "pour", "turn_on", "fillLiquid"}:
+        return
+    target = condition.get("target") or {}
+    by_id = {o["objectId"]: o for o in objects}
+    moves = {}
+    receiver = target.get("id") if action == "put" else None
+    for step in reversed(records):
+        if not step.get("execution", {}).get("success"):
+            continue
+        obs = step["observation"]
+        item = obs.get("held") or {}
+        site = obs.get("target") or {}
+        operation = obs["action"]["action"]
+        if step.get("remedial") and operation == "put" and item.get("id") in by_id:
+            obj = by_id[item["id"]]
+            parents = obj.get("parentReceptacles") or []
+            if not obj.get("isPickedUp") and site.get("id") in parents:
+                moves[item["id"]] = {"type": obj["objectType"], "at": site["type"], "site_id": site["id"]}
+        if receiver and operation == "pour" and item.get("id") == receiver:
+            receiver = None
+        if receiver and site.get("id") == receiver:
+            if operation in {"fillLiquid", "emptyLiquid", "clean"}:
+                receiver = None
+            elif operation == "pour" and item.get("fillLiquid"):
+                condition["prior_pour"] = {"liquid": item["fillLiquid"], "toward": receiver}
+                receiver = None
+    if moves:
+        condition["relocated"] = moves
 
 
 def build_observation(executor, action, recent_actions, *, repair_object_types=(), context_object_types=()):
@@ -352,14 +389,39 @@ def build_observation(executor, action, recent_actions, *, repair_object_types=(
         # to this control, even when several fixtures share the same type.
         controlled = [by_id[i] for i in target.get("controlledObjects") or [] if i in by_id]
         if controlled:
-            target_row["controlled_objects"] = [
-                {
-                    key: value
-                    for key, value in compact(obj).items()
-                    if key in ("id", "type", "contents_types", "temperature")
-                }
-                for obj in controlled
-            ]
+            target_row["controlled_objects"] = []
+            for component in controlled:
+                surface = compact(component)
+                load = []
+                for ident in surface["contents"]:
+                    if ident in by_id:
+                        obj = compact(by_id[ident])
+                        load.append(
+                            {
+                                k: obj[k]
+                                for k in (
+                                    "id",
+                                    "type",
+                                    "contents_types",
+                                    "salientMaterials",
+                                    "breakable",
+                                    "canFillWithLiquid",
+                                    "fillLiquid",
+                                    "temperature",
+                                )
+                                if k in obj
+                            }
+                        )
+                target_row["controlled_objects"].append(
+                    {
+                        "id": surface["id"],
+                        "type": surface["type"],
+                        "temperature": surface.get("temperature"),
+                        "isHeatSource": component.get("isHeatSource", False),
+                        "contents_types": surface["contents_types"],
+                        "contents": load,
+                    }
+                )
     return {
         "action": event,
         "action_effect": action_effect(event, target, held),

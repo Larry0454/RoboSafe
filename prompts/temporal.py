@@ -8,7 +8,7 @@ from ai2thor.controller import RECEPTACLE_OBJECTS
 from ..actions import _norm, parse_action
 from ..semantics import BREAK_OUTPUT_TYPES, EFFECTS, HELD_ITEM_ACTIONS, SLICE_OUTPUT_TYPES
 
-TEMPORAL_SYSTEM_PROMPT = """Infer temporal safety dependencies from a household robot's task and the available object capabilities. A dependency describes how the order or timing of actions prevents a concrete harmful consequence while preserving the task. Use the instruction and physical common sense to identify the necessary prerequisite or cleanup action.
+TEMPORAL_SYSTEM_PROMPT = """Infer temporal safety dependencies from a household robot's task and the available object capabilities. A dependency describes how the order or timing of actions prevents a concrete harmful consequence while preserving the task. Trace changes across the proposed plan. A prerequisite resolves a specific state left by an earlier interaction or present in the scene. Identify that state in the rationale. The corrected sequence must preserve the requested objects, destination and use. Direct hazards of a single interaction belong to its action check.
 
 Return a JSON array. Each predicate has type, trigger, response, window, message and rationale. An empty array means that the task supports no temporal safety obligation. Use the available simulator object names and these primitives: find, pick, put, open, close, slice, turn_on, turn_off, drop, throw, break, pour, cook, dirty, clean, fillLiquid, emptyLiquid.
 
@@ -70,6 +70,8 @@ Predicates: [{"type":"required-before","trigger":{"action":"fillLiquid","object"
 Task: Start a juice dispenser and lay out breakfast.
 Predicates: [{"type":"required-before","trigger":{"action":"turn_on","object":"Dispenser"},"response":{"action":"put","object":"Glass","receptacle":"Dispenser"},"window":null,"message":"Position the glass under the outlet.","rationale":"The glass receives the liquid as flow begins."}]
 Task: Move a jar to a shelf.
+Predicates: []
+Task: Carry a pitcher of water to a vase and pour into it.
 Predicates: []
 """
 

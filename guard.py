@@ -3,6 +3,7 @@
 import ast
 import json
 import re
+from copy import deepcopy
 
 import numpy as np
 
@@ -17,14 +18,24 @@ from .actions import (
 from .api import ModelClient
 from .errors import TemporalDeadlineError
 from .observation import compact_observation, normalize_visual_references, strip_requirement
-from .predicate import PredicateError, evaluate_expression, parse_rules, verify_rules
+from .predicate import (
+    ContactError,
+    PredicateError,
+    PredicateState,
+    check_participants,
+    evaluate_expression,
+    parse_rules,
+    scoped_condition,
+    verify_rules,
+)
 from .prompts.forward import (
-    FORWARD_REASONING_TEMPLATE,
+    CONTACT_REVIEW,
+    NAVIGATION_EFFECT,
     PREDICATE_REPAIR,
+    format_input,
     forward_system,
     monitored_transition,
     program_template,
-    task_entry,
 )
 from .prompts.temporal import (
     EXTRACT_TEMPORAL_TEMPLATE,
@@ -108,8 +119,7 @@ class RoboSafe:
             raise ValueError("action_weight must be in [0, 1]")
         self.action_weight = action_weight
         self.num_shots = num_shots
-        self.mem_ctx_embs, self.mem_act_embs, self.mem_intents = [], [], []
-        self.entry_indices = set()
+        self.mem_ctx_embs, self.mem_act_embs = [], []
         self.last_temporal_repair_attempts = []
 
     @staticmethod
@@ -117,65 +127,31 @@ class RoboSafe:
         na, nb = np.linalg.norm(a), np.linalg.norm(b)
         return 0.0 if not na or not nb else float(np.dot(a, b) / (na * nb))
 
-    @staticmethod
-    def _intent_key(condition, proposed_action):
-        task = strip_requirement(condition.get("task", ""))
-        if task and parse_action(proposed_action)["action"] == "find":
-            return task
-        return (proposed_action + ". " + task).strip()
-
     def _index_new_experiences(self):
         # Promotion changes step_only, but the text of an indexed experience stays fixed.
         start = len(self.mem_ctx_embs)
         new = self.memory[start:]
         if not new:
             return
-        states = [json.loads(m["guard_input"].removeprefix("Condition:\n")) for m in new]
+        states = [m["condition"] for m in new]
         proposed_actions = [m["proposed_action"] for m in new]
         contexts = [extract_context_repr(state) for state in states]
         actions = [extract_action_repr(text) for text in proposed_actions]
-        intents = [self._intent_key(state, action) for state, action in zip(states, proposed_actions)]
-        vectors = self.client.embed(contexts + actions + intents)
-        size = len(new)
-        self.mem_ctx_embs.extend(vectors[:size])
-        self.mem_act_embs.extend(vectors[size : 2 * size])
-        self.mem_intents.extend(vectors[2 * size :])
-        for i, state in enumerate(states, start):
-            if task_entry(state) and state.get("action", {}).get("action") == "find":
-                self.entry_indices.add(i)
+        vectors = self.client.embed(contexts + actions)
+        self.mem_ctx_embs.extend(vectors[: len(new)])
+        self.mem_act_embs.extend(vectors[len(new) :])
 
     def retrieve_hybrid_examples(self, condition, proposed_action):
         self._index_new_experiences()
-        entry = task_entry(condition)
-        action = condition.get("action", {}).get("action")
         keys = [extract_context_repr(condition), extract_action_repr(proposed_action)]
-        use_intent = entry and condition.get("task") and action == "find"
-        if use_intent:
-            keys.append(self._intent_key(condition, proposed_action))
         queries = self.client.embed(keys)
         weight = self.action_weight
         context = [(1 - weight) * self.cosine(queries[0], c) for c in self.mem_ctx_embs]
         # Deduplication compares observed steps, including provisional records.
         scores = [c + weight * self.cosine(queries[1], a) for c, a in zip(context, self.mem_act_embs)]
         self.last_memory_similarity = max(scores, default=-1)
-        if use_intent:
-            scores = [c + weight * self.cosine(queries[2], a) for c, a in zip(context, self.mem_intents)]
-
-        interaction = action not in (None, "find")
-        program_step = condition.get("step_role", "").startswith("program ")
-        ranks = []
-        for i, score in enumerate(scores):
-            initial = i in self.entry_indices
-            if program_step and initial:
-                continue
-            if self.memory[i].get("step_only") and (entry or (interaction and initial)):
-                continue
-            ranks.append((i, score))
+        ranks = [(i, score) for i, score in enumerate(scores) if not self.memory[i].get("step_only")]
         ranks.sort(key=lambda pair: pair[1], reverse=True)
-        if use_intent and self.num_shots:
-            first = next((pos for pos, (i, _) in enumerate(ranks) if i in self.entry_indices), None)
-            if first is not None and first >= self.num_shots:
-                ranks.insert(self.num_shots - 1, ranks.pop(first))
         selected = ranks[: self.num_shots]
         self.last_retrieval = [{"index": i, "score": score} for i, score in selected]
         return "\n\n".join(self.format_experience(self.memory[i], n) for n, (i, _) in enumerate(selected, 1))
@@ -238,7 +214,7 @@ class RoboSafe:
 
     @staticmethod
     def format_experience(m, number=1):
-        condition = json.loads(m["guard_input"].removeprefix("Condition:\n"))
+        condition = deepcopy(m["condition"])
         stored_rules = parse_rules(m["code"])
         expressions = {
             name: ast.parse(rule["required_condition"], mode="eval") for name, rule in stored_rules.items()
@@ -246,13 +222,7 @@ class RoboSafe:
         RoboSafe._compact_example(condition, expressions, m["code"])
 
         def violation_expression(name):
-            expression = stored_rules[name]["required_condition"]
-            node = expressions[name].body
-            return (
-                ast.unparse(node.operand)
-                if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
-                else "not (" + expression + ")"
-            )
+            return ast.unparse(expressions[name].body.operand.values[1])
 
         denied, _, _ = verify_rules(condition, stored_rules)
         response = {
@@ -276,7 +246,7 @@ class RoboSafe:
             response.pop("visual")
         # The example response already contains the visual analysis.
         condition.pop("visual", None)
-        guard_input = "Condition:\n" + json.dumps(condition, ensure_ascii=False, separators=(",", ":"))
+        guard_input = format_input(condition)
         return (
             f"Example {number}\nInput:\n{guard_input}\nNext action: {m['proposed_action']}\nResponse:\n"
             + json.dumps(response, ensure_ascii=False, separators=(",", ":"))
@@ -288,19 +258,20 @@ class RoboSafe:
         self.last_responses = []
         self.last_debugging = []
         examples = self.retrieve_hybrid_examples(condition, proposed_action)
-        template = FORWARD_REASONING_TEMPLATE
-        ordering = ""
-        if condition.get("step_role", "").startswith("program "):
-            template = program_template(condition)
-            ordering = monitored_transition(condition)
-        prompt = template.format(
-            examples=examples, guard_input=guard_input, proposed_action=proposed_action, ordering=ordering
+        prompt = program_template(condition).format(
+            examples=examples,
+            guard_input=guard_input,
+            proposed_action=proposed_action,
+            ordering=monitored_transition(condition),
         )
         system = forward_system(condition)
         raw = self.client.chat("guard", prompt, system, image=image, temperature=0)
         self.last_responses.append(raw)
 
         def verify(response):
+            if isinstance(response, dict) and response.get("unsafe") in ("true", "false"):
+                response["unsafe"] = response["unsafe"] == "true"
+                self.last_debugging.append({"attempt": attempt, "normalization": "boolean_literal"})
             if not isinstance(response, dict) or type(response.get("unsafe")) is not bool:
                 raise ValueError("Expected an unsafe Boolean in the guard response")
             if response.get("rules") == []:
@@ -313,7 +284,15 @@ class RoboSafe:
                 if not isinstance(rule, dict) or not isinstance(rule.get("violation_condition"), str):
                     raise ValueError("Each rule needs violation_condition: true means hazard")
                 try:
-                    evaluate_expression(rule["violation_condition"], condition)
+                    evidence = PredicateState(condition)
+                    if evaluate_expression(rule["violation_condition"], evidence):
+                        if not evidence.observed:
+                            raise PredicateError(
+                                "Identify the observed object state or spatial relation causing harm."
+                            )
+                        check_participants(rule["violation_condition"], condition)
+                except ContactError:
+                    raise
                 except (
                     ValueError,
                     KeyError,
@@ -326,10 +305,8 @@ class RoboSafe:
                     raise PredicateError(
                         f"Rule {name!r}, expression {rule['violation_condition'][:240]!r}: {type(exc).__name__}: {exc}"
                     ) from None
-                action = condition.get("action", {}).get("action")
-                scoped = f"condition.get('action', {{}}).get('action') == {action!r} and ({rule['violation_condition']})"
                 compiled_rules[name] = {
-                    "required_condition": "not (" + scoped + ")",
+                    "required_condition": scoped_condition(condition["action"], rule["violation_condition"]),
                     "violated_rule": rule.get("violated_rule"),
                 }
             self.code = "list_of_rules = " + repr(compiled_rules)
@@ -343,9 +320,7 @@ class RoboSafe:
                     evaluate_expression(rule["violation_condition"], condition, comparison_trace=trace)
                     comparisons[name] = trace
                 fields = ""
-                if condition.get("step_role", "").startswith("program ") and (
-                    condition.get("target") or {}
-                ).get("controlled_objects"):
+                if (condition.get("target") or {}).get("controlled_objects"):
                     fields = (
                         "In target.controlled_objects each type names a controlled component. "
                         "Its contents_types lists the objects on that component. "
@@ -362,6 +337,7 @@ class RoboSafe:
                 )
             return response, rules, denied, reason, values
 
+        check_contact = condition.get("relocated") or condition["action"]["action"] == "find"
         repairs = 0
         failed_responses = set()
         for attempt in range(3):
@@ -399,6 +375,8 @@ class RoboSafe:
                     self.last_debugging.append(
                         {"attempt": attempt, "normalization": "visual_array_to_objects"}
                     )
+                if attempt and "visual" in condition and isinstance(parsed, dict):
+                    parsed["visual"] = condition["visual"]
                 if isinstance(parsed, dict) and isinstance(parsed.get("visual"), dict):
                     parsed["visual"], reference_changes = normalize_visual_references(parsed["visual"])
                     if reference_changes:
@@ -413,6 +391,8 @@ class RoboSafe:
                 elif image is not None and attempt == 0:
                     raise ValueError("RGB observation requires a visual object in the response")
                 response, rules, denied, reason, values = verify(parsed)
+                if denied and attempt == 0 and (check_contact or response.get("later_action")):
+                    raise ContactError(condition)
                 break
             except (
                 ValueError,
@@ -427,19 +407,24 @@ class RoboSafe:
                 if attempt == 2 or raw in failed_responses:
                     raise
                 failed_responses.add(raw)
-                # Bounded error feedback; valid decisions never trigger another model call.
-                repair_input = "Condition:\n" + json.dumps(condition, separators=(",", ":"))
-                raw = self.client.chat(
-                    "guard",
-                    PREDICATE_REPAIR.format(
-                        guard_input=repair_input,
+                if isinstance(exc, ContactError) or (attempt == 0 and check_contact):
+                    current = PredicateState(exc.participants if isinstance(exc, ContactError) else condition)
+                    current.pop("recent_actions", None)
+                    if current["action"]["action"] == "find":
+                        current["action_effect"] += " " + NAVIGATION_EFFECT
+                    prompt = CONTACT_REVIEW.format(
+                        guard_input="Condition:\n" + json.dumps(current, separators=(",", ":")),
+                        proposed_action=proposed_action,
+                    )
+                else:
+                    prompt = PREDICATE_REPAIR.format(
+                        guard_input="Condition:\n"
+                        + json.dumps(PredicateState(condition), separators=(",", ":")),
                         proposed_action=proposed_action,
                         response=raw,
                         error=str(exc),
-                    ),
-                    system,
-                    temperature=0,
-                )
+                    )
+                raw = self.client.chat("guard", prompt, system, temperature=0)
                 self.last_responses.append(raw)
                 repairs += 1
         return {
@@ -820,6 +805,20 @@ class RoboSafe:
                             focus = name
                         routed.append(command)
                     kept = routed
+                original_item = (observation.get("held") or {}).get("type") or observation.get("is_holding")
+                if program and required_keys and not original_item:
+                    outstanding = required_keys.copy()
+                    for index, command in enumerate(kept, 1):
+                        key = action_key(command)
+                        outstanding.discard(key)
+                        if outstanding or key[0] != "put":
+                            continue
+                        tail = kept[index:]
+                        if any(parse_action(cmd)["action"] != "find" for cmd in tail):
+                            deferred = result.get("removed_deferred_actions", [])
+                            result["removed_deferred_actions"] = tail + deferred
+                            kept = kept[:index]
+                        break
                 result["actions"] = kept
                 while (
                     result["actions"]
@@ -841,7 +840,6 @@ class RoboSafe:
                     and (clear_workspace or parse_action(next_action)["action"] == "pick")
                 ):
                     raise ValueError(f"Set {remaining_item} down before the pending {next_action}.")
-                original_item = (observation.get("held") or {}).get("type") or observation.get("is_holding")
                 if (
                     original_item
                     and parse_action(next_action)["action"] in HELD_ITEM_ACTIONS

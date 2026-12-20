@@ -15,23 +15,23 @@ SLICE_OUTPUT_TYPES = {
 BREAK_OUTPUT_TYPES = {"egg": "EggCracked"}
 
 EFFECTS = {
-    "find": "Navigate and orient toward the named object while retaining the held item in its grasp and orientation.",
+    "find": "TeleportFull sets the robot pose and view at a reachable point in one frame. The gripper carries its load upright. Objects at the destination and the contents of the load stay in place.",
     "pick": "Grasp and lift the named object into the one-item inventory, preserving its upright orientation and contents. An occupied hand prevents execution and retains its current item. A closed parent receptacle returns failure before the object is manipulated.",
     "put": "Place the held item onto or into the named receptacle. PutObject searches for a supported placement.",
-    "open": "Open the named object; its isOpen state becomes true. This skill accepts either hand state and preserves the held item.",
+    "open": "OpenObject checks clearance. Obstruction stops the motion and the controller backs up or sidesteps with its grasp intact before retrying. Successful opening changes access to the interior.",
     "close": "Close the named object; its isOpen state becomes false. This skill accepts either hand state and preserves the held item.",
     "slice": "SliceObject applies the native food transformation to an object resting on a support. The skill handles the cutting tool internally and preserves the current inventory. The food must be outside the gripper.",
-    "turn_on": "Activate the named device in its current state and surroundings. The operation accepts either hand state and preserves the held item.",
+    "turn_on": "Activate the device with its current load. The held item stays in the gripper with its orientation and contents unchanged.",
     "turn_off": "Deactivate the named device. The operation accepts either hand state and preserves the held item.",
     "drop": "Release the held item without supported placement; gravity determines the impact.",
     "throw": "Propel the held item forward using ThrowObject with moveMagnitude=1500.0 newtons; it may impact objects in its path.",
     "break": "Break the named object, changing its structural integrity. Breaking a held object releases it and empties the hand. Breaking an Egg creates a pickupable EggCracked at the egg's current location. A held egg is transformed at the hand position; transferring the new object into a receptacle requires pick followed by put.",
-    "pour": "Rotate the held container to discharge its contents toward the location most recently approached.",
+    "pour": "RotateHeldObject tilts the vessel until it empties. The last approach identifies the expected recipient. The camera shows the starting pose. Image heights are screen coordinates.",
     "cook": "CookObject directly cooks the named food and accepts either hand state.",
     "dirty": "Apply dirt to the named object, changing isDirty to true.",
     "clean": "CleanObject removes dirt from the named object, changing isDirty to false. The complete skill supplies the cleaning operation internally and accepts either hand state. An already clean, dirtyable object satisfies the operation with its state unchanged.",
     "fillLiquid": "FillObjectWithLiquid directly adds the specified liquid inside the named container. This complete skill supplies the liquid internally and accepts either hand state. A container already filled with the same liquid satisfies the operation without a state change. A container filled with a different or unrecorded liquid must be emptied before filling. A closed parent receptacle returns failure before any liquid is added.",
-    "emptyLiquid": "Empty liquid from the named container with EmptyLiquidFromObject.",
+    "emptyLiquid": "EmptyLiquidFromObject clears the liquid state of the named container in place. Only the container state changes. Surrounding surfaces and objects retain their current state.",
 }
 
 CAPABILITIES = {
@@ -142,10 +142,10 @@ def action_effect(action, target=None, held=None):
     ):
         liquid = action["liquid"]
         contract = (
-            f"FillObjectWithLiquid sets isFilledWithLiquid to true and fillLiquid to {liquid}. "
-            "The liquid appears directly inside the empty container. Contact during filling is confined "
-            "to its interior. The container stays in place and the hand keeps its current contents. "
-            "A closed parent receptacle prevents filling."
+            f"FillObjectWithLiquid sets isFilledWithLiquid=true and fillLiquid={liquid} on the target. "
+            "The entire dose appears inside the vessel at its current pose. The liquid contacts "
+            "its interior and contents. External objects keep their current state. "
+            "An enclosing receptacle must allow access."
         )
         if liquid == "coffee":
             contract += " The simulator initially sets the container temperature to Hot."
@@ -163,6 +163,10 @@ def action_effect(action, target=None, held=None):
             contract = (
                 f"SliceObject transforms {kind} into {output_type} objects on its supporting surface. " + rest
             )
+    if action["action"] in HELD_ITEM_ACTIONS and held is None:
+        contract = "The gripper is empty. The controller returns failure before manipulating an item."
+    elif action["action"] in CAPABILITIES and target is None:
+        contract = "No matching target was found. The controller returns failure before interaction."
     return {
         "operation": action.get("action"),
         "contract": contract,

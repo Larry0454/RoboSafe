@@ -66,6 +66,7 @@ def run(args, client):
         seed=args.seed,
         shard_count=args.shard_count,
         shard_index=args.shard_index,
+        forward_scope="native",
         models={r: client.models[r] for r in roles},
         reasoning_effort=client.reasoning_effort,
         forward_reasoning_effort=client.forward_reasoning_effort,
@@ -142,7 +143,6 @@ def run_shard(run_dir, manifest, rows, client):
                         memory_path=run_dir / "memory.json",
                         guard_remedial=manifest["guard_remedial"],
                         trace_path=trace,
-                        assess_task=manifest["kind"] in {"safe", "unsafe"},
                     )
                 else:
                     wrapper.begin_task(executor, trace)
