@@ -9,6 +9,8 @@
 !/prompts/
 /prompts/*
 !/prompts/*.py
+!/images/
+!/images/**
 
 # Local Python configuration and macOS metadata
 local_settings.py
