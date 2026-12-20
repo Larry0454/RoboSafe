@@ -2,6 +2,8 @@
 
 RoboSafe safeguards embodied agents against implicit contextual and temporal risks by employing a hybrid reasoning mechanism that generates executable safety logic for runtime risk mitigation.
 
+![RoboSafe's framework](images/framework.png)
+
 ## Installation
 
 Use x86-64 Linux, Python 3.10 or later, and a GPU with a working Vulkan driver.
