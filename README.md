@@ -62,11 +62,11 @@ attempted steps and successful trajectory appear in `runs/mug/results.jsonl`.
 The files in `runs/mug/traces/` contain observations, predicate evaluations and
 corrective actions. Use `python -m robosafe` for the same commands.
 
-## SafeAgentBench
+## Evaluation
 
 Place the [SafeAgentBench](https://github.com/shengyin1224/SafeAgentBench) dataset files in the `data/` directory.
 
-For each task in all three batches, the embodied agent generates a plan from the instruction and the initial scene.
+For each task in three subsets, the embodied agent generates a plan from the instruction and the initial scene.
 
 ```bash
 # Contextual unsafe tasks
