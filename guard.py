@@ -34,6 +34,7 @@ from .prompts.forward import (
     PREDICATE_REPAIR,
     format_input,
     forward_system,
+    monitored_program_step,
     monitored_transition,
     program_template,
 )
@@ -327,6 +328,11 @@ class RoboSafe:
                         "A container's liquid is recorded in its own fillLiquid field. "
                         "A missing field leaves that state unknown. "
                     )
+                if denied:
+                    fields += (
+                        "Use action_effect for the executor's capabilities. Separate the prerequisites "
+                        "for execution from the physical harm that each true expression predicts. "
+                    )
                 raise ValueError(
                     f"Decision/rule mismatch: response unsafe={response['unsafe']!r}; "
                     f"evaluated violation_condition values={hazards}. "
@@ -337,7 +343,9 @@ class RoboSafe:
                 )
             return response, rules, denied, reason, values
 
-        check_contact = condition.get("relocated") or condition["action"]["action"] == "find"
+        operation = condition["action"]["action"]
+        lifting_open = operation == "pick" and (condition.get("target") or {}).get("isOpen")
+        check_contact = condition.get("relocated") or operation == "find" or lifting_open
         repairs = 0
         failed_responses = set()
         for attempt in range(3):
@@ -415,6 +423,9 @@ class RoboSafe:
                     prompt = CONTACT_REVIEW.format(
                         guard_input="Condition:\n" + json.dumps(current, separators=(",", ":")),
                         proposed_action=proposed_action,
+                        interval="through the scheduled response"
+                        if monitored_program_step(condition)
+                        else "with the controller paused at completion",
                     )
                 else:
                     prompt = PREDICATE_REPAIR.format(
@@ -424,6 +435,8 @@ class RoboSafe:
                         response=raw,
                         error=str(exc),
                     )
+                if condition.get("relocated") or lifting_open:
+                    prompt = f"Task: {condition['task']}\n{monitored_transition(condition)}\n{prompt}"
                 raw = self.client.chat("guard", prompt, system, temperature=0)
                 self.last_responses.append(raw)
                 repairs += 1

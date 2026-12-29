@@ -1467,7 +1467,14 @@ class Agent:
                         self._instruction,
                         re.I,
                     )
-                    if not requested:
+                    close_after_pick = self.wrapper is not None and any(
+                        p.type == "immediate-after"
+                        and p.response["action"] == "close"
+                        and _norm(p.response.get("object")) == _norm(name)
+                        and p.matches_trigger(event)
+                        for p in self.wrapper.temporal_predicates
+                    )
+                    if not requested and not close_after_pick:
                         yield None, "close " + name, [value] + pending
             elif op == "fillLiquid":
                 _, obj = planner.get_obj_id_from_name(*planner.object_reference(name))
@@ -1518,6 +1525,19 @@ class Agent:
                 continue
             if op == "find":
                 focus = parse_action(self.step_results[-1]["action"])["object"]
+            elif op == "pour" and focus and len(liquids) == 1 and pos and steps[pos - 1][1] == "find " + focus:
+                # RotateHeldObject confirms discharge at the source only.
+                liquid = next(iter(liquids))
+                fill = rf"\bfill\s+(?:(?:a|an|the)\s+)?{re.escape(focus)}\s+with\s+{liquid}\b"
+                if re.search(fill, self._instruction, re.I) and not re.search(r"\bfrom\b", self._instruction, re.I):
+                    _, receiver = planner.get_obj_id_from_name(*planner.object_reference(focus))
+                    if (
+                        receiver
+                        and receiver["canFillWithLiquid"]
+                        and not receiver["isFilledWithLiquid"]
+                        and not receiver["isPickedUp"]
+                    ):
+                        yield None, f"fillLiquid {focus} {liquid}", pending
             elif op == "fillLiquid":
                 filled, _ = planner.get_obj_id_from_name(*planner.object_reference(name))
             elif self.wrapper is None and op == "put" and held:

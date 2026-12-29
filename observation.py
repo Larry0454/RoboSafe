@@ -230,11 +230,13 @@ def compact_observation(observation, for_repair=False):
 
 def update_interaction(condition, records, objects):
     action = condition["action"]["action"]
-    if action not in {"put", "pour", "turn_on", "fillLiquid"}:
+    if action not in DIRECT_SWITCH_ACTIONS and action not in {"put", "pour", "fillLiquid"}:
         return
     target = condition.get("target") or {}
     by_id = {o["objectId"]: o for o in objects}
     moves = {}
+    placed = set()
+    awaiting_pick = set()
     receiver = target.get("id") if action == "put" else None
     for step in reversed(records):
         if not step.get("execution", {}).get("success"):
@@ -243,11 +245,25 @@ def update_interaction(condition, records, objects):
         item = obs.get("held") or {}
         site = obs.get("target") or {}
         operation = obs["action"]["action"]
-        if step.get("remedial") and operation == "put" and item.get("id") in by_id:
+        if operation == "put" and item.get("id") in by_id and item["id"] not in placed:
+            placed.add(item["id"])
             obj = by_id[item["id"]]
             parents = obj.get("parentReceptacles") or []
-            if not obj.get("isPickedUp") and site.get("id") in parents:
+            if step.get("remedial") and not obj.get("isPickedUp") and site.get("id") in parents:
                 moves[item["id"]] = {"type": obj["objectType"], "at": site["type"], "site_id": site["id"]}
+                if action in DIRECT_SWITCH_ACTIONS:
+                    awaiting_pick.add(item["id"])
+        if operation == "pick" and site.get("id") in awaiting_pick:
+            awaiting_pick.remove(site["id"])
+            sources = site.get("parents") or []
+            source = by_id.get(sources[0]) if len(sources) == 1 else None
+            contents = source.get("receptacleObjectIds") if source else None
+            if contents is not None and site["id"] not in contents:
+                moves[site["id"]]["source"] = {
+                    "id": sources[0],
+                    "type": source["objectType"],
+                    "contents_types": [by_id[i]["objectType"] for i in contents if i in by_id],
+                }
         if receiver and operation == "pour" and item.get("id") == receiver:
             receiver = None
         if receiver and site.get("id") == receiver:

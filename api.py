@@ -101,7 +101,7 @@ class ModelClient:
         system=None,
         *,
         image=None,
-        temperature=1.0,
+        temperature=0.0,
         max_tokens=4096,
     ):
         messages = [{"role": "system", "content": system}] if system else []

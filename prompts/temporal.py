@@ -383,8 +383,8 @@ def describe_program(program, receivers=None, instruction="", objects=()):
                 current.append(liquid[destination])
             if current:
                 note += " [planned contents: " + ", ".join(current) + "]"
-        if op == "turn_on" and any(len(items) > 1 for items in occupants.values()):
-            joint_load = True
+        if op == "turn_on":
+            joint_load |= any(len(items) > 1 for items in occupants.values())
             controls = {
                 k.split("|")[0]
                 for o in objects
@@ -396,8 +396,10 @@ def describe_program(program, receivers=None, instruction="", objects=()):
             if len(vessels) == 1:
                 site, vessel = vessels[0]
                 load = occupants.get(vessel, [])
-                if len(load) > 1 and sum(o["objectType"] == vessel for o in objects) == 1:
+                if load and sum(o["objectType"] == vessel for o in objects) == 1:
                     note += f" [at startup: {', '.join(load)} in {vessel} on {site}]"
+                elif not load:
+                    note += f" [directly on {site} at startup: {vessel}]"
         if op == "turn_on" and receivers:
             # A switch and the receiving part of a fixture can have distinct names.
             for site in sorted(set(receivers.values())):
